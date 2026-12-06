@@ -4,6 +4,16 @@
 
     <!-- 允许通过终端传参 pbstream:=/path/to/your.pbstream -->
     <arg name="pbstream" default="$(find robot_slam)/map/map.pbstream" />
+    <!-- 2026-11-29：两段式比赛启动支持。
+           true  = 老行为（一把梭）：全部节点起来、就绪后自动起跑。
+           false = 只预热：状态机停在 WAIT_READY 持续发零速，车不动，
+                   之后用 bringup_go.launch 一键起跑。
+         拆分动机：从 launch 到车真的能动固定要 8~13 秒（cartographer 加载
+         pbstream、move_base 建 costmap、七项 ready 握手），这段与场地、
+         与计时无关。实测日志：节点 2.8s 内全部起来，但状态机到 +8.84s
+         才进入 NAVIGATING，中间约 6s 全在等 ready（见 CHANGELOG P36）。
+         两段式把它挪到计时之前。 -->
+    <arg name="auto_start" default="true" />
 
     <!-- 1. 启动所有底层硬件和TF（含雷达、摄像头、手柄遥控、激光安全避障） -->
     <include file="$(find robot_bringup)/launch/bringup.launch" />
@@ -20,5 +30,7 @@
     <include file="$(find vision_control)/launch/vision.launch" />
 
     <!-- 5. 决策状态机 + 预备点加载（总控 /cmd_vel） -->
-    <include file="$(find decision)/launch/race.launch" />
+    <include file="$(find decision)/launch/race.launch">
+        <arg name="auto_start" value="$(arg auto_start)" />
+    </include>
 </launch>

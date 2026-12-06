@@ -1,5 +1,14 @@
 <launch>
     <!-- V4.1 全自动比赛总入口：硬件 + 定位 + 导航 + 视觉 + 决策 -->
+    <!-- 2026-11-29：新增 auto_start 参数以支持两段式启动。
+         true  = 一把梭（老行为）：全部节点拉起后，就绪即自动起跑。
+         false = 只预热不起跑：状态机停在 WAIT_READY 持续发零速，
+                 之后用 bringup_go.launch 一键起跑。
+                        （主入口是 robot_bringup/bringup_localization.launch，
+          本文件是次要入口，两者都支持 auto_start。）
+         两段式的收益：把 Cartographer 加载 pbstream、costmap 初始化、
+         各节点 ready 握手这些**固定开销**挪到计时之前完成，
+         计时开始的瞬间车就能走。实测这段开销约 9s（见 CHANGELOG P36）。 -->
 
     <!-- 1. 底层硬件、TF、雷达、摄像头 -->
     <include file="$(find robot_bringup)/launch/bringup.launch" />
@@ -7,6 +16,7 @@
     <!-- 2. Cartographer 纯定位（加载已建图 pbstream，原点=建图起始点） -->
     <arg name="pbstream" default="$(find robot_slam)/map/map.pbstream" />
     <arg name="active_file" default="$(find robot_slam)/map/bundles/active.yaml" />
+    <arg name="auto_start" default="true" />
     <include file="$(find robot_slam)/launch/localization.launch">
         <arg name="pbstream" value="$(arg pbstream)" />
     </include>
@@ -20,5 +30,6 @@
     <!-- 5. 决策状态机 + 预备点保存（总控 /cmd_vel） -->
     <include file="$(find decision)/launch/race.launch">
         <arg name="active_file" value="$(arg active_file)" />
+        <arg name="auto_start" value="$(arg auto_start)" />
     </include>
 </launch>

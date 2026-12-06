@@ -2,6 +2,12 @@
     <!-- 决策：比赛状态机 + 预备点保存 -->
 
     <arg name="active_file" default="$(find robot_slam)/map/bundles/active.yaml" />
+    <!-- 2026-11-29：起跑方式参数化（配合两段式启动）。
+         true  = 老行为：状态机一就绪就自动发 goal 起跑。
+         false = 预热模式：状态机停在 WAIT_READY 并持续发零速（车不动），
+                 等待外部调用 /race/start 服务起跑。
+         两段式启动用 false，见 robot_bringup/launch/bringup_armed.launch。 -->
+    <arg name="auto_start" default="true" />
     <!-- 严格加载与 active 地图同版本的预备点；缺失/损坏时不发布。 -->
     <node pkg="robot_bringup" type="waypoints_saver.py" name="waypoints_saver" output="screen">
         <param name="button_idx" value="1" />
@@ -12,20 +18,98 @@
 
     <!-- 比赛状态机（导航 -> 视觉伺服 -> 盲搜） -->
     <node pkg="decision" type="race_state_machine_node" name="race_state_machine" output="screen">
+        <param name="auto_start" value="$(arg auto_start)" />
         <rosparam>
-            auto_start: true
-            allow_visual_during_navigation: false
-            readiness_timeout: 0.5
+            <!-- 2026-11-27 启用：导航途中看到**稳定**蓝目标就直接开过去。
+                 判据：目标连续新鲜 >= target_stable_time(0.4s)，
+                 避免一闪而过的蓝色误触发抢占。
+                 抢占后取消 move_base 目标，转入 VISUAL 由视觉伺服直接接近。 -->
+            allow_visual_during_navigation: true
+            <!-- 心跳/scan 新鲜度阈值。Pi 4B 上 Cartographer + move_base 抢 CPU 时
+                 回调延迟 1~2s 很常见，0.5s 会误判。这里放宽到 1.0s，
+                 并且真正判死由 stale_fault_timeout 控制（见下）。 -->
+            readiness_timeout: 1.0
+            <!-- 短暂失效的容忍上限：超过 readiness_timeout 先停车等待
+                 （不换状态、不消耗重试次数），超过本值才判 FAULT。
+                 背景：实测两次 SEARCHING 都没转满一圈就停：
+                   16:16 因 localization 心跳断 6s 就 FAULT
+                   16:17 因 scan 判定过期 9s 就 FAULT（9s×0.5rad/s≈258°）
+                 4.0s 足够滤掉 CPU 毛刺，又不至于让真故障拖太久。 -->
+            stale_fault_timeout: 4.0
             nav_cmd_timeout: 0.5
             vision_cmd_timeout: 0.3
-            target_timeout: 0.3
+            <!-- 视觉目标/状态保鲜时长。
+                 原 0.3s 太紧：相机 15fps(66ms/帧) 加 CPU 抖动，
+                 两帧不来就判丢失，导致 VISUAL 反复退出回 SEARCHING
+                 （实测 4~5s 就回退一次，表现为“走一半又开始转”）。 -->
+            target_timeout: 0.5
             goal_timeout: 120.0
-            search_speed: 0.20
-            search_max_time: 20.0
+            <!-- 到达 B 点后的有界自转搜索角速度。
+                 0.5 rad/s = 与手柄右摇杆推满(joy_repeat scale_vth=0.5)等速，
+                 也等于 TEB max_vel_theta(0.5)，安全层 max_wz=2.5 不限速。
+                 0.5rad/s 下 search_max_angle(6.3rad≈360°) 约 12.6s 先触发，
+                 本项仅在角度累计失效时兜底。 -->
+            search_speed: 0.5
+            search_max_time: 35.0
             search_max_angle: 6.3
-            search_max_attempts: 2
+            <!-- P1-5: 2 次很容易被一次抖动耗光直接进终态，放宽到 5。 -->
+            search_max_attempts: 5
             target_stable_time: 0.4
             reached_stable_time: 0.8
+            <!-- 2026-12-02：导航→视觉接管的剩余距离门槛（米）。
+                 **参照点是 B 点（预备点），不是终点墙。**
+                 waypoint_ 来自 /vision_start_point，即 waypoints_saver 按 B 键
+                 保存、随地图 bundle 版本化的 vision_start_point 坐标。
+                 用 B 点做参照更稳：它是建图时人工标定的固定地图坐标，
+                 不随现场摆位漂移；而"视觉接管"本质就是抄近路去 B 点，
+                 两者可直接比较。若改用终点墙距离，就得依赖视觉/雷达估计。
+
+                 为什么要这个门槛（a059fa40 实测）：
+                 起点 5.49m，车只走了 3.21m（还剩 3.79m）就被
+                 allow_visual_during_navigation 抢进 VISUAL。
+                 此时纸的像素面积仅 193px，而 min_area=180 —— 刚好在检测边缘，
+                 detector 日志是"候选=1 面积不足=1"。
+                 接管后 /vision/target 断流 16s（[vis] 的 area/ce 完全不变），
+                 车 speed 恒为 0 -> 超时回 SEARCHING 原地转 -> 转几圈又看到 ->
+                 再接管 -> 再丢。就是"导航一半停在远处转圈"。
+                 数值越小接管越晚；设很大（如 99）= 几乎总是允许接管（旧行为）。
+                 = 0 表示禁用导航中接管。
+                 2026-12-02：2.0 -> 1.5（用户要求再收紧一点）。
+                 2026-12-06：1.5 -> 1.0（视觉接管推迟到离 B 点 1m 内）。
+                 1m 处纸的像素面积更大，检测稳定性更高。 -->
+            nav_takeover_max_dist: 1.0
+            <!-- 2026-12-02 P46：**已删除**"起步朝向保护"的三个参数。
+                 原为 nav_startup_guard_time / nav_vx_guard_angle_deg /
+                 nav_vx_guard_min_scale，作用是"起步 1s 内按到 B 点的方位角
+                 压低 vx"，用来缓解 TEB 朝挡板墙画大弧线的问题。
+
+                 删除原因：那是 TEB 未配置 via points 时代的权宜之计。
+                 P45 启用 global_plan_viapoint_sep=0.3 + weight_viapoint=20 后，
+                 TEB 已经真正沿全局路径走，而 bearing 量的是**到 B 点**的方向
+                 ——路径是先直行再转 90°，所以起步时 B 点在侧方 55°，
+                 即使车**完全正确地沿路径直行**，bearing 依然是 55°，
+                 补丁会误判"方向错"并削速。属于假阳性，留着只有坏处。
+                 详见 CHANGELOG P46。 -->
+            <!-- 视觉短暂丢帧的容忍时长。相机 12.5Hz + Pi 抖动时
+                 target_fresh 会在 0/1 间来回跳；原实现一帧失败就退出 VISUAL
+                 并消耗一次重搜，5 次后进 FAULT —— 表现为"车走几秒就开始转圈，
+                 最后停在离终点很远的地方"。1.5s 相当于允许丢 18 帧。 -->
+            visual_lost_grace: 1.5
+            <!-- FAULT 后视觉连续正常多久自动恢复。
+                 实测视觉只是短暂失效就进了 FAULT，之后视觉完全恢复
+                 （ALIGNED、target_fresh=1、vx=0.457）但车永远不动，
+                 必须手动 /race/reset。设为 1.0 后会自动继续伺服。
+                 设为 0 可关闭自动恢复（退回纯终态）。（此条为注释补充） -->
+            fault_recover_time: 1.0
+            <!-- P1-3: VISUAL 稳态判据久不成立时的兜底。
+                 visual_standoff 必须与 vision.launch 的 standoff_distance 一致。 -->
+            visual_max_time: 25.0
+            visual_standoff: 0.45
+            visual_park_window: 0.15
+            <!-- 远程接近(APPROACH)阶段的超时倍率。B 点可能离终点好几米，
+                 按 approach_speed(0.55 m/s) 算 8m 约 15s，留足转向/摆正余量。
+                 超时后回 SEARCHING 重试，不会无限前进也不会误判到达。 -->
+            approach_timeout_factor: 3.0
         </rosparam>
     </node>
 </launch>

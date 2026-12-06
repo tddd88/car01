@@ -34,11 +34,29 @@
         <param name="max_accel_x" value="10.0" />
         <param name="max_accel_y" value="10.0" />
         <param name="max_accel_yaw" value="10.0" />
-        <!-- 速度上限也放宽到接近手柄极限，避免安全节点二次限速
-             2026-10-25 ZCode: max_vx 1.5 -> 1.8 与 TEB max_vel_x 对齐(节点校验上限 2.0) -->
-        <param name="max_vx" value="1.8" />
-        <param name="max_vy" value="1.5" />
+        <!-- 速度上限对齐 **STM32 固件实际能力**（2026-11-30 二次更新）。
+             固件硬钳位（用户提供）：
+                 |vx| <= 1200 mm/s = 1.2 m/s   ← 从 1.0 提到 1.2
+                 |vy| <= 1000 mm/s = 1.0 m/s
+                 |w|  <= 4000 mrad/s = 4.0 rad/s
+             安全层上限跟随提到 1.2（与 TEB max_vel_x 1.152 对齐，
+             避免口径不一致）。同时把 CPU 降下来：
+             扫掠步数 ∝ 制动时间 ∝ 速度，远比 2.6 m/s 时代轻。 -->
+        <param name="max_vx" value="1.4" />
+        <param name="max_vy" value="1.4" />
         <param name="max_wz" value="2.5" />
+        <!-- 2026-11-29：制动模型 1.0 -> 1.3（修"提到 2.2 感觉没变化"）。
+             安全节点用 deceleration 估算刹车距离，要求
+                 前方净空 >= v^2 / (2*decel)
+             才发全速，否则按比例缩放。这是"2.2 没变化"的**主因**：
+                 decel=1.0 时 2.2 m/s 需 2.42m 净空
+                 4x5m 场地里靠墙时净空常 < 1m -> 速度被一路缩放
+                 提到 2.6 更需要 2.6m（decel=1.0），几乎全程达不到。
+             decel=1.3 时 2.2 m/s 只需 1.86m，明显更容易跑起来。
+             取值依据：TEB acc_lim_x 已设为 1.5，说明底盘能做到该量级的
+             加减速；安全层取 1.3（略低于 TEB）留余量。
+             若现场出现刹不住 / 撞墙，先调回 1.0 再排查。 -->
+        <param name="linear_deceleration" value="1.3" />
     </node>
 
     <!-- 关闭雷达安全时：arbiter 输出（TwistStamped）relay 到 /cmd_vel_auto_stamped，

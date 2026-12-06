@@ -10,6 +10,22 @@
     <param name="planner_frequency" value="1.0" />
     <param name="conservative_reset_dist" value="3.0" />
 
+    <!-- 2026-11-30 新增：禁止全局规划穿越未知区域。
+         必须与 global_costmap_params.yaml 的 track_unknown_space: true 配对：
+           track_unknown_space: true  -> 未观测栅格标为 NO_INFORMATION
+           allow_unknown: false       -> 规划器拒绝经过 NO_INFORMATION
+         只改其中一个都不起作用：若 track_unknown_space 为 false，
+         未知栅格已被写成 FREE，规划器根本看不到"这里是未知"。
+         目的：修"起步先规划出一条穿向墙/未建图区域的路径，
+               车朝那个方向跑一段后才重新规划出正常路线"。
+         风险：地图若在起点与终点之间有缺口，会报 "Failed to get a plan"。
+               那时应先检查建图覆盖，而不是放宽此项。
+         default_tolerance 保持默认（0）：不把目标点自动挪到最近可行点，
+               避免"目标其实不可达却被悄悄挪走"的假成功。 -->
+    <rosparam ns="GlobalPlanner">
+      allow_unknown: false
+    </rosparam>
+
     <!-- 代价图参数 -->
     <rosparam file="$(find navigation)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
     <rosparam file="$(find navigation)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />

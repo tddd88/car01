@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<launch>
+    <!--
+      两段式比赛启动 · 第一段：预热（车保持静止）
+
+      为什么拆
+      ========
+      从 launch 到"车真的能动"固定要 8~13 秒，花在这些地方：
+        * cartographer 加载 pbstream 并让定位轨迹变 ACTIVE
+        * move_base 建全局/局部 costmap（static layer 载入地图）
+        * 七项 ready 握手（预备点/control/safety/localization/scan/
+          map->base_link TF/move_base action）
+      实测日志（CHANGELOG P36）：节点 2.8s 内全部起来，但状态机到
+      +8.84s 才进入 NAVIGATING，中间约 6s 全在等 ready。
+      这段开销与场地、与计时无关，纯粹是初始化 —— 提前做掉就不吃成绩。
+
+      本 launch 做什么
+      ================
+      拉起比赛全部节点，但 auto_start:=false：
+        * 状态机停在 WAIT_READY，每个 tick 发零速 -> 车不动
+        * move_base 收不到 goal -> 不规划、不发速度
+        * 视觉节点输出只有状态机在 VISUAL 时才采纳 -> 不动车
+
+      预热完成后状态机打印一次（ASCII，现场日志可读）：
+          [race] ARMED: all ready, robot holding still.
+          Run bringup_go.launch (or /race/start) to go.
+
+      看到这句就可以随时起跑，等多久都不影响成绩。
+      若某项掉线会打印 [race] WAITING: <REASON>，恢复后重新打印 ARMED。
+      还差哪一项可以直接看 REASON：
+          NO_WAYPOINT / CONTROL_NOT_READY / SAFETY_NOT_READY /
+          LOCALIZATION_NOT_READY / SCAN_STALE /
+          TF_MAP_BASE_LINK_STALE / MOVE_BASE_ACTION_NOT_READY
+
+      用法
+      ====
+        roslaunch robot_bringup bringup_armed.launch
+        roslaunch robot_bringup bringup_armed.launch pbstream:=/path/to/other.pbstream
+
+      计时开始瞬间另开一个终端：
+        roslaunch robot_bringup bringup_go.launch
+
+      注意
+      ====
+        * 想恢复一把梭：roslaunch robot_bringup bringup_localization.launch
+          （auto_start 默认 true，行为与以前完全一致）
+        * 预热期间不要按手柄使能键：arbiter 会切人工接管，状态机进 PAUSED
+          并拒绝起跑（刻意的保护）。误按了松开后
+          rosservice call /race/resume "{}"
+    -->
+    <arg name="pbstream" default="$(find robot_slam)/map/map.pbstream" />
+
+    <include file="$(find robot_bringup)/launch/bringup_localization.launch">
+        <arg name="pbstream" value="$(arg pbstream)" />
+        <!-- 关键：只预热，不起跑。 -->
+        <arg name="auto_start" value="false" />
+    </include>
+</launch>
