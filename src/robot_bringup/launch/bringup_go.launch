@@ -1,0 +1,62 @@
+<?xml version="1.0"?>
+<launch>
+    <!--
+      两段式比赛启动 · 第二段：一键起跑
+
+      前提：bringup_armed.launch 已经在跑，且屏幕上出现过
+            [race] ARMED: all ready, robot holding still. Run bringup_go.launch
+
+      本 launch 只做一件事：调用状态机的 /race/start 服务。
+      服务内部校验全部 ready 条件，通过后立刻 sendGoal() 发 move_base goal。
+
+      时间尺度
+      ========
+  起跑动作本身 = 一次服务调用 + 一个 20Hz tick，即几十毫秒，
+      不含任何加载/初始化开销。这就是"敲下去车很快就能起来"的原因。
+
+      用法
+      ====
+        roslaunch robot_bringup bringup_go.launch
+
+      可选参数
+      ========
+        retry_timeout   起跑重试总时长，默认 2.0s
+                        预热已就绪时第一枪即中；这点重试只为盖住
+                        ready 心跳 1s 新鲜度窗口的偶发抖动。
+        retry_interval  重试间隔，默认 0.1s
+
+      失败怎么看
+      ==========
+      失败会打印 [race_go] START FAILED ... 并附上最后一次原因，例如：
+        NO_WAYPOINT                    -> 地图 bundle 里没有 A/B 点
+        LOCALIZATION_NOT_READY         -> cartographer 还在加载 / 定位丢了
+        TF_MAP_BASE_LINK_STALE         -> cartographer 没出 TF，
+                                          常见原因是底盘 odom 没数据
+                                          （STM32 串口没连 / 没上电）
+        SAFETY_NOT_READY               -> 雷达没数据（laser_safety 判 SCAN_NONE）
+        SCAN_STALE                     -> 雷达断流
+      起跑失败不会让车动，排查后直接重跑本 launch 即可。
+
+      只想单独调服务时：
+        rosservice call /race/start "{}"
+    -->
+    <arg name="retry_timeout" default="2.0" />
+    <arg name="retry_interval" default="0.1" />
+
+    <!-- 2026-11-30：改用 **C++ 版** 客户端（race_start_client_node）。
+         实测（同一台 Pi 4B、同一预热状态，"从敲命令到车动"）：
+             roslaunch + python 客户端   5.39s
+             rosservice call             2.27s
+             rosrun + C++ 客户端         1.27s
+             直接跑 C++ 二进制           0.38s   <- 最快，用 go.sh
+         原因：`import rospy` 实测要 1.75s，而 roscpp 只需几十 ms；
+         再加 roslaunch 自身（python import + 启动 server）约 3.3s。
+         本 launch 保留 roslaunch 方式（便于习惯/传参/统一日志），
+         但节点已换成 C++，可省掉那 1.7s 的 python 启动。
+         要压到极限请用：bash go.sh （见 CHANGELOG P41） -->
+    <node pkg="robot_bringup" type="race_start_client_node" name="race_start_client"
+          output="screen" required="true">
+        <param name="retry_timeout" value="$(arg retry_timeout)" />
+        <param name="retry_interval" value="$(arg retry_interval)" />
+    </node>
+</launch>

@@ -138,6 +138,13 @@ target_link_libraries(laser_safety_node ${catkin_LIBRARIES})
 
 add_executable(chassis_corrector_node src/chassis_corrector_node.cpp)
 target_link_libraries(chassis_corrector_node ${catkin_LIBRARIES})
+
+# 2026-11-30：C++ 版一键起跑客户端。
+# 存在的唯一理由是**启动开销**：Pi 4B 上 `import rospy` 要 1.75s，
+# 而 roscpp 只需几十 ms。配合跳过 roslaunch（约 3.3s），
+# 可把"敲下命令到车动"从 5.39s 压到 ~0.5s（见 CHANGELOG P41）。
+add_executable(race_start_client_node src/race_start_client_node.cpp)
+target_link_libraries(race_start_client_node ${catkin_LIBRARIES})
 # add_library(${PROJECT_NAME}
 #   src/${PROJECT_NAME}/robot_bringup.cpp
 # )

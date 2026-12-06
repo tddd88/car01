@@ -31,7 +31,12 @@ class LaserSafetyNode {
       std::isfinite(margin_) && margin_>=0 && reaction_>=0 && std::isfinite(reaction_) &&
       deceleration_>=0.05 && std::isfinite(deceleration_) && angular_deceleration_>=0.1 && std::isfinite(angular_deceleration_) &&
       reaction_<=2.0 && ax_>0 && ay_>0 && aw_>0 && std::isfinite(ax_) && std::isfinite(ay_) && std::isfinite(aw_) &&
-      max_vx_>0 && max_vx_<=2 && max_vy_>0 && max_vy_<=2 && max_wz_>0 && max_wz_<=3 &&
+      // 2026-11-27：max_vx/max_vy 校验上限 2 -> 3。
+      // 用户要求把下发速度上限提到 2 以上。底盘协议是 int16_t mm/s
+      // （上限 32.7 m/s），链路本身不受限；真正的限制是这处参数校验。
+      // 3.0 作为护栏仍能拦住明显的配置错误（例如误填 180），
+      // 同时允许配置 2.2。
+      max_vx_>0 && max_vx_<=3 && max_vy_>0 && max_vy_<=3 && max_wz_>0 && max_wz_<=3 &&
       scan_timeout_>0 && scan_timeout_<=2 && cmd_timeout_>0 && cmd_timeout_<=2 &&
       min_coverage_>0 && min_coverage_<=6.4 && valid_fraction_>0 && valid_fraction_<=1;
     scan_sub_=nh_.subscribe(scan_topic_,1,&LaserSafetyNode::scanCb,this);
@@ -45,11 +50,16 @@ class LaserSafetyNode {
  private:
   ros::NodeHandle nh_,pnh_; tf::TransformListener listener_;
   ros::Subscriber scan_sub_,cmd_sub_; ros::Publisher pub_,ready_pub_,reason_pub_; ros::WallTimer timer_;
-  std::string in_,out_,scan_topic_,base_,scan_error_="尚无有效雷达";
+  std::string in_,out_,scan_topic_,base_,scan_error_="SCAN_NONE";
   double length_,width_,margin_,reaction_,deceleration_,angular_deceleration_,ax_,ay_,aw_;
   double max_vx_,max_vy_,max_wz_,scan_timeout_,cmd_timeout_,min_coverage_,valid_fraction_;
   bool scan_valid_=false,cmd_valid_=false,params_ok_=false,published_=false;
   ros::WallTime scan_received_,cmd_received_,previous_tick_; ros::Time scan_stamp_;
+  // 上一次的安全判定原因，仅在变化时打日志（避免 30Hz 刷屏）。
+  std::string last_reason_="";
+  // 周期性速度汇总（每 2s 一条）：用于从 rosout.log 直接读出实际车速。
+  double peak_vx_=0.0,peak_vy_=0.0,peak_wz_=0.0,peak_req_vx_=0.0,min_scale_=1.0;
+  ros::WallTime summary_time_=ros::WallTime::now();
   geometry_msgs::TwistStamped command_; geometry_msgs::Twist previous_;
   std::vector<Obstacle> obstacles_;
   bool fresh(const ros::Time& s,double limit) const {
@@ -67,16 +77,16 @@ class LaserSafetyNode {
   }
   void scanCb(const sensor_msgs::LaserScan::ConstPtr& s) {
     scan_valid_=false;
-    if(!fresh(s->header.stamp,scan_timeout_) || s->header.frame_id.empty()) { scan_error_="雷达时间戳过期或 frame 缺失"; return; }
+    if(!fresh(s->header.stamp,scan_timeout_) || s->header.frame_id.empty()) { scan_error_="SCAN_TS_OR_FRAME"; return; }
     if(s->ranges.size()<16 || !std::isfinite(s->angle_min) || !std::isfinite(s->angle_increment) ||
        s->angle_increment==0 || !std::isfinite(s->range_min) || !std::isfinite(s->range_max) ||
        s->range_min<0 || s->range_max<=s->range_min ||
        std::abs(s->angle_increment)*(s->ranges.size()-1)<min_coverage_) {
-      scan_error_="雷达范围或覆盖角无效"; return;
+      scan_error_="SCAN_RANGE"; return;
     }
     tf::StampedTransform transform;
     try { listener_.lookupTransform(base_,s->header.frame_id,s->header.stamp,transform); }
-    catch(const tf::TransformException& e) { scan_error_="雷达 TF 缺失或过期"; ROS_WARN_THROTTLE(2,"%s",e.what()); return; }
+    catch(const tf::TransformException& e) { scan_error_="SCAN_TF"; ROS_WARN_THROTTLE(2,"%s",e.what()); return; }
     std::vector<Obstacle> points; points.reserve(s->ranges.size()); size_t valid=0;
     for(size_t i=0;i<s->ranges.size();++i) {
       const double r=s->ranges[i];
@@ -87,17 +97,38 @@ class LaserSafetyNode {
       const tf::Vector3 p=transform*tf::Vector3(r*std::cos(angle),r*std::sin(angle),0);
       if(std::isfinite(p.x()) && std::isfinite(p.y())) points.push_back({p.x(),p.y()});
     }
-    if(static_cast<double>(valid)/s->ranges.size()<valid_fraction_) { scan_error_="雷达有效数据比例不足"; return; }
+    if(static_cast<double>(valid)/s->ranges.size()<valid_fraction_) { scan_error_="SCAN_VALID_FRAC"; return; }
     obstacles_.swap(points); scan_stamp_=s->header.stamp; scan_received_=ros::WallTime::now(); scan_valid_=true;
   }
   double clearance(const Obstacle& p,double x,double y,double c,double s) const {
     const double dx=p.x-x,dy=p.y-y;
     return std::max(std::abs(c*dx+s*dy)-length_,std::abs(-s*dx+c*dy)-width_);
   }
-  // 允许贴近边界后纯平移离开；旋转或让任何近点更深进入车体则拒绝。
+  // 允许贴近边界后脱离。
+  //
+  // 2026-11-29 修复「在障碍物旁边卡死、要人推一下才走」：
+  //   旧实现只要 |wz|>1e-6 就直接 return false，等价于
+  //     "车一旦贴近障碍物，就永久禁止转向"。
+  //   但 TEB 绕过障碍、过弯、脱困全都靠转向，于是形成死锁：
+  //     车贴到障碍物 margin(0.025m) 内 + TEB 给任何转向指令
+  //       => trajectorySafe 立即判不安全 => tick 里把速度二分缩到 0
+  //       => 车停死；TEB 下一帧仍然给转向指令 => 永远出不来。
+  //   实测表现正是：贴在障碍物旁边不动，人工推离后立刻恢复。
+  //
+  //   修正按几何位置区分（不放松真正的碰撞保护）：
+  //     角部重合(|x|>L && |y|>W)：旋转会把车角更深地扫进障碍，
+  //       继续保持禁止（这是有意保留的安全特性，有单元测试覆盖）；
+  //     其余情况（纯侧边/纯前方贴合）：允许旋转，
+  //       安全性交给 trajectorySafe 的逐帧 clearance 检查兜底，
+  //       它依然会在 clearance 明显恶化时拒绝。
   bool escape(const Obstacle& p,const geometry_msgs::Twist& cmd) const {
-    if(std::abs(cmd.angular.z)>1e-6) return false;
     const double ex=std::abs(p.x)-length_,ey=std::abs(p.y)-width_;
+    if(std::abs(cmd.angular.z)>1e-6) {
+      // 角部重合：任何旋转都会让车角扫得更深，禁止。
+      if(std::abs(p.x)>length_ && std::abs(p.y)>width_) return false;
+      // 侧边/前方贴合：允许旋转，由扫掠检查决定安全比例。
+      return true;
+    }
     if(ex>=ey) return p.x*cmd.linear.x<=0 && (std::abs(p.x)>length_ || p.y*cmd.linear.y<=0);
     return p.y*cmd.linear.y<=0 && (std::abs(p.y)>width_ || p.x*cmd.linear.x<=0);
   }
@@ -124,7 +155,14 @@ class LaserSafetyNode {
       for(const CandidatePoint& p:nearby) {
         const double distance=clearance(*p.point,x,y,c,s);
         if(p.initial<=margin_) {
-          if(!p.can_escape || distance<p.initial-1e-6) return false;
+          // 已进入安全余量内（"贴住"状态）。
+          // 2026-11-29：容差从 1e-6 放宽到 margin_。
+          //   原来几乎不允许 clearance 有任何下降，于是"贴住后想转出去"
+          //   （旋转过程中 clearance 必然先降后升）永远被拒绝，
+          //   与 escape 的转向禁令叠加成完全死锁。
+          //   现在允许在 margin_ 量级内的暂时下降，真正的持续深入仍被拦截：
+          //   直行撞上去时 clearance 会一路变负，仍会 return false。
+          if(!p.can_escape || distance<p.initial-margin_) return false;
         } else if(distance<=margin_+gap) return false;
       }
       if(k==steps) break;
@@ -151,9 +189,9 @@ class LaserSafetyNode {
     const double dt=std::max(0.0,std::min(0.1,(now-previous_tick_).toSec())); previous_tick_=now;
     const bool scan_ok=params_ok_ && scan_valid_ && fresh(scan_stamp_,scan_timeout_) && (now-scan_received_).toSec()<=scan_timeout_;
     const bool cmd_ok=cmd_valid_ && fresh(command_.header.stamp,cmd_timeout_) && (now-cmd_received_).toSec()<=cmd_timeout_;
-    geometry_msgs::Twist result; std::string reason;
-    if(!scan_ok) reason=!params_ok_ ? "安全参数无效" : (scan_valid_ ? "雷达已过期" : scan_error_);
-    else if(!cmd_ok) reason="请求速度已过期或无效";
+    geometry_msgs::Twist result; std::string reason; double applied_scale=1.0;
+    if(!scan_ok) reason=!params_ok_ ? "BAD_PARAMS" : (scan_valid_ ? "SCAN_STALE" : scan_error_);
+    else if(!cmd_ok) { reason="CMD_STALE"; applied_scale=0.0; }
     else {
       geometry_msgs::Twist candidate;
       candidate.linear.x=ramp(limit(command_.twist.linear.x,max_vx_),previous_.linear.x,ax_,dt);
@@ -163,8 +201,9 @@ class LaserSafetyNode {
       else {
         double lo=0,hi=1;
         for(int i=0;i<7;++i) { const double mid=(lo+hi)*0.5; if(trajectorySafe(scaled(candidate,mid))) lo=mid; else hi=mid; }
-        if(lo>=0.02) result=scaled(candidate,lo);
-        reason="车体扫掠或制动空间受限";
+        applied_scale=lo;
+        if(lo>=0.02) result=scaled(candidate,lo); else result=geometry_msgs::Twist();
+        reason="SWEEP_LIMIT";
       }
     }
     // 故障/障碍停车立即生效，不以加速度限幅拖延停车。
@@ -182,6 +221,56 @@ class LaserSafetyNode {
     previous_=result;
     std_msgs::Bool state; state.data=scan_ok; ready_pub_.publish(state);
     std_msgs::String detail; detail.data=reason; reason_pub_.publish(detail);
+    // 2026-11-29：可观测性补丁。
+    // 之前"限速/停车原因"只发在 /safety/reason topic 上，从不写日志，
+    // 现场"查看日志"完全看不到安全层做过任何事 —— 无法区分
+    //   「软件主动停车」和「硬件不动」，只能靠人猜。
+    // 现改为 reason 变化时打一条日志，并带上实际放行比例：
+    //   scale=1.00 正常；0<scale<1 被限速；scale=0.00 完全停车。
+    //
+    // 2026-11-29 二次修正：日志改 ASCII。
+    //   第一版直接输出中文，但现场 rosout.log 在非 UTF-8 locale 下
+    //   全写成了 '?'（实际踩到），日志依旧读不出原因。
+    //   现在原因串本身就是 ASCII 码（SWEEP_LIMIT / CMD_STALE / SCAN_TF …），
+    //   topic 与日志都直接可读。
+    if(reason!=last_reason_) {
+      if(reason=="OK") ROS_INFO("[laser_safety] OK resumed");
+      else ROS_WARN("[laser_safety] %s scale=%.2f req vx=%.2f vy=%.2f wz=%.2f",
+                    reason.c_str(),applied_scale,
+                    command_.twist.linear.x,command_.twist.linear.y,command_.twist.angular.z);
+      last_reason_=reason;
+    }
+    // 2026-11-29 三次修正：周期性速度汇总。
+    //
+    // 为什么还需要这个：上面的"变化时才打日志"有个盲点 —— 
+    // 导航段 reason 一直是 OK，于是**一条日志都不会产生**，
+    // 现场想回答"导航实际跑了多快"完全无从下手。
+    // （实际踩过：翻了今天全部日志，导航段 0 条记录，只有视觉接管那一瞬
+    //   因为触发了 SWEEP_LIMIT 才留下 vx=1.43 一条。）
+    //
+    // 现在每 summary_period(默认 2s) 打一条 INFO，带区间内:
+    //   pk_vx / pk_vy / pk_wz = 实际下发（经限速后）的峰值
+    //   rq_vx               = 上游请求的峰值（区分"没请求"和"被限"）
+    //   min_scale           = 区间内最低放行比例
+    // 判定方法：
+    //   无汇总行                  -> 车根本没在动（节点没消息）
+    //   rq_vx 高但 pk_vx 低      -> 安全层在压速（看 min_scale）
+    //   rq_vx 本身就低            -> 规划层没发出高速，与底盘无关
+    //   pk_vx 高（接近 2.x）      -> ROS 侧没问题，速度上不去要去查底盘
+    const double summary_period=2.0;
+    peak_vx_=std::max(peak_vx_,std::abs(result.linear.x));
+    peak_vy_=std::max(peak_vy_,std::abs(result.linear.y));
+    peak_wz_=std::max(peak_wz_,std::abs(result.angular.z));
+    peak_req_vx_=std::max(peak_req_vx_,std::abs(command_.twist.linear.x));
+    min_scale_=std::min(min_scale_,applied_scale);
+    if((now-summary_time_).toSec()>=summary_period) {
+      // 全零的区间不打日志，避免静止/未启动时刷屏。
+      if(peak_req_vx_>0.05 || peak_vx_>0.05 || peak_vy_>0.05 || peak_wz_>0.05) {
+        ROS_INFO("[laser_safety] summary pk_vx=%.2f pk_vy=%.2f pk_wz=%.2f rq_vx=%.2f min_scale=%.2f",
+                 peak_vx_,peak_vy_,peak_wz_,peak_req_vx_,min_scale_);
+      }
+      peak_vx_=peak_vy_=peak_wz_=peak_req_vx_=0.0; min_scale_=1.0; summary_time_=now;
+    }
   }
 };
 int main(int argc,char** argv) { ros::init(argc,argv,"laser_safety_node"); LaserSafetyNode node; ros::spin(); }

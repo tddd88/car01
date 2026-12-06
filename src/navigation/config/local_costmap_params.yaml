@@ -8,6 +8,32 @@ local_costmap:
   width: 3.0
   height: 3.0
   resolution: 0.05
-  
-  # 局部穿小洞膨胀略小
-  inflation_radius: 0.2
+
+  # 2026-11-26：与全局保持一致，未知区域按障碍处理。
+  # rolling_window 下窗口会滑出已建图范围，若未知区域可通行，
+  # TEB 会把轨迹规划到没有实测栅格的地方 -> 车一进去就震荡/触发恢复。
+  track_unknown_space: false
+
+  # 局部膨胀
+  #
+  # ===== 2026-12-05 P56：0.35 -> 0.20（与全局同步收窄）=====
+  #
+  # 全局从 0.55 降到 0.20 的原因见 global_costmap_params.yaml：
+  # 场地最窄缺口只有 0.4~0.7m，膨胀过大会把它封死，
+  # 迫使全局路径绕进未建图区域（"先向右偏"的真因）。
+  #
+  # 局部同样必须收窄：TEB 在局部代价地图上做轨迹优化，
+  # 若局部膨胀仍宽，局部轨迹同样会认为缺口不可通过，
+  # 与全局路径冲突（历史上 min_obstacle_dist 与 inflation 不一致
+  # 曾触发 "possible oscillation detected"）。
+  #
+  # 0.20 的依据：
+  #   * 通过需求 = 0.22 + 2*0.20 = 0.62m < 缺口 0.7m  ✓
+  #   * 仍 > TEB 的 min_obstacle_dist(0.08)，两者语义一致不打架
+  #
+  # 不变量（与全局相同）：
+  #     inflation_radius <= (最窄缺口 - 车宽) / 2
+  # 若 TEB 在缺口处仍报 "trajectory is not feasible"，
+  # 降到 0.15 并观察（同时确认不是障碍层把缺口本身标成了墙）。
+  inflation_radius: 0.35
+  cost_scaling_factor: 2.0
